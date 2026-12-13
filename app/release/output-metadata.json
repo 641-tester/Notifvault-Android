@@ -4,7 +4,7 @@
     "type": "APK",
     "kind": "Directory"
   },
-  "applicationId": "com.example.notifvault",
+  "applicationId": "com.alex.notifvault",
   "variantName": "release",
   "elements": [
     {

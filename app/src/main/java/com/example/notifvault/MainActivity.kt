@@ -45,8 +45,70 @@ data class SavedNotif(
     val isPinned: Boolean = false,
     val epochMs: Long = System.currentTimeMillis()
 )
+object CrashBlackBox {
+    private val breadcrumbs = ArrayDeque<String>(6)
+    private var watchdogStarted = false
+
+    fun logAction(action: String) {
+        val t = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        if (breadcrumbs.size >= 5) breadcrumbs.removeFirst()
+        breadcrumbs.addLast("[$t] $action")
+    }
+
+    fun getBreadcrumbsText(): String = if (breadcrumbs.isEmpty()) "None recorded yet" else breadcrumbs.joinToString(" -> ")
+
+    fun install(context: Context) {
+        val appCtx = context.applicationContext
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val time = SimpleDateFormat("dd MMM yyyy, HH:mm:ss.SSS", Locale.getDefault()).format(Date())
+                val rootCause = generateSequence(throwable) { it.cause }.last()
+                val topFrame = rootCause.stackTrace.firstOrNull { it.className.contains("notifvault") } ?: rootCause.stackTrace.firstOrNull()
+                val report = """
+                    Status: CRASH_DETECTED (APP:CRASH)
+                    Time: $time | Thread: ${thread.name}
+                    Reason: ${rootCause.javaClass.simpleName}: ${rootCause.message ?: "Unknown"}
+                    Location: ${topFrame?.fileName ?: "Unknown"}:${topFrame?.lineNumber ?: -1}
+                    Last User Actions: ${getBreadcrumbsText()}
+                """.trimIndent()
+                appCtx.getSharedPreferences("crash_blackbox", Context.MODE_PRIVATE)
+                    .edit().putString("last_crash_report", report).commit()
+            } catch (_: Exception) {}
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+
+        if (!watchdogStarted) {
+            watchdogStarted = true
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            Thread {
+                while (true) {
+                    try {
+                        Thread.sleep(5000L)
+                        var responded = false
+                        mainHandler.post { responded = true }
+                        Thread.sleep(3000L)
+                        if (!responded) {
+                            val time = SimpleDateFormat("dd MMM yyyy, HH:mm:ss.SSS", Locale.getDefault()).format(Date())
+                            val anrReport = """
+                                Status: ANR_DETECTED (UI_FREEZE > 3000ms)
+                                Time: $time
+                                Reason: Main UI thread blocked / unresponsive
+                                What User Tried Before/During: ${getBreadcrumbsText()}
+                            """.trimIndent()
+                            appCtx.getSharedPreferences("crash_blackbox", Context.MODE_PRIVATE)
+                                .edit().putString("last_anr_report", anrReport).apply()
+                        }
+                    } catch (_: InterruptedException) { break }
+                }
+            }.apply { isDaemon = true; start() }
+        }
+    }
+}
 
 object NotifStore {
+
+
     val items = mutableListOf<SavedNotif>()
     val ignoredApps = mutableSetOf<String>()
     var isPrivacyMaskOn = false
@@ -202,6 +264,19 @@ class MainActivity : FragmentActivity() {
 
     private var isScrollFrozen=false
 
+    private val notifPermLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            sendTestNotif()
+        } else {
+            Toast.makeText(this, if (isRo) "Activează Notificările din Setări!" else "Turn ON Notifications in Settings!", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            })
+        }
+    }
+
 
     private val screenCaptureCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         android.app.Activity.ScreenCaptureCallback {
@@ -226,6 +301,9 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashBlackBox.install(this)
+        CrashBlackBox.logAction("App Started")
+
         val prefs = getSharedPreferences("notif_vault_settings", Context.MODE_PRIVATE)
         blockScreenshots = prefs.getBoolean("block_screenshots", false)
         bioAutoLock = prefs.getBoolean("biometric_autolock", true)
@@ -475,14 +553,68 @@ class MainActivity : FragmentActivity() {
     updateSettingsButtons()
 
     settingsInner.addView(TextView(this).apply {
-        text = if (isRo) "APLICAȚII DETECTATE (APASĂ PT. A IGNORA / ACTIVA)" else "DETECTED APPS (TAP TO MUTE / UNMUTE)"
+        text = if (isRo) "APLICAȚII INSTALATE (APASĂ PT. A IGNORA / ACTIVA)" else "DETECTED APPS (TAP TO MUTE / UNMUTE)"
         textSize = 11.5f; setTextColor(Color.parseColor("#7AA2F7")); setPadding(8, 0, 0, 10)
     })
-    ignoredAppsContainer = LinearLayout(this).apply {
+        val appSearchInput = EditText(this).apply {
+            hint = if (isRo) "Caută aplicație..." else "Search installed app..."
+            textSize = 14f
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = pill("#141923", 24f)
+            setPadding(36, 22, 36, 22)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 14) }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    buildIgnoredAppsList(s?.toString()?.trim() ?: "")
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            })
+        }
+        settingsInner.addView(appSearchInput)
+
+        ignoredAppsContainer = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL; background = pill("#141923", 28f); setPadding(28, 24, 28, 24)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 22) }
     }
     settingsInner.addView(ignoredAppsContainer)
+        val privacyBtn = Button(this).apply {
+            text = if (isRo) "Politică de Confidențialitate & Termeni (100% Offline)" else "Privacy Policy & Terms of Use (100% Offline)"
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = pill("#1A2236", 24f)
+            setPadding(36, 26, 36, 26)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 18) }
+            addSpringTouch(this)
+            setOnClickListener {
+                val b = "\u2022"
+                val msg = if (isRo) {
+                    "POLITICĂ DE CONFIDENȚIALITATE\n" +
+                            "$b 100% Offline: Aplicația nu are permisiunea INTERNET și nu trimite date pe niciun server.\n" +
+                            "$b Stocare Locală: Toate notificările sunt salvate exclusiv în baza de date SQLite de pe telefonul tău.\n" +
+                            "$b Control Total: Poți șterge sau exporta oricând datele din Setări.\n\n" +
+                            "TERMENI DE UTILIZARE\n" +
+                            "$b Aplicație oferită „ca atare” pentru arhivarea personală a notificărilor. Utilizatorul este responsabil pentru protejarea dispozitivului și a fișierelor exportate."
+                } else {
+                    "PRIVACY POLICY\n" +
+                            "$b 100% Air-Gapped: This app has zero INTERNET permission and never transmits data to any server.\n" +
+                            "$b On-Device Storage: All notifications are stored strictly in a local SQLite database on your device.\n" +
+                            "$b Full Control: You can export or wipe all data anytime in Settings.\n\n" +
+                            "TERMS OF USE\n" +
+                            "$b Provided \"as-is\" for personal notification archiving. You remain solely responsible for securing your device and exported backups."
+                }
+                android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+
+                    .setTitle(if (isRo) "Confidențialitate & Termeni" else "Privacy Policy & Terms")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+        settingsInner.addView(privacyBtn)
 
     settingsInner.addView(TextView(this).apply {
         text = if (isRo) "DATE TEHNICE & DIAGNOSTIC (DEBUG)" else "TECHNICAL & DIAGNOSTIC DATA (DEBUG)"
@@ -573,6 +705,9 @@ class MainActivity : FragmentActivity() {
     NotifStore.onUpdate = { runOnUiThread { refreshAllViews() } }
 }
 private fun selectTab(index: Int) {
+    val tabNames = listOf("Vault", "Stats", "Settings")
+    CrashBlackBox.logAction("Opened Tab: ${tabNames.getOrElse(index) { "$index" }}")
+
     tabVaultView.visibility = if (index == 0) View.VISIBLE else View.GONE
     tabStatsView.visibility = if (index == 1) View.VISIBLE else View.GONE
     tabSettingsView.visibility = if (index == 2) View.VISIBLE else View.GONE
@@ -649,16 +784,21 @@ private fun refreshStatsTab(total: Int, today: Int, otp: Int, deleted: Int) {
         }
     }
 }
-private fun buildIgnoredAppsList() {
-    ignoredAppsContainer.removeAllViews()
-    val allKnownApps = (NotifStore.items.map { it.appName } + NotifStore.ignoredApps).distinct().sorted()
-    if (allKnownApps.isEmpty()) {
-        ignoredAppsContainer.addView(TextView(this).apply {
-            text = if (isRo) "Nicio aplicație detectată încă." else "No apps detected yet."
-            setTextColor(Color.GRAY); textSize = 13f
-        })
-        return
-    }
+    private fun buildIgnoredAppsList(query: String = "") {
+        ignoredAppsContainer.removeAllViews()
+        val allKnownApps = (getAllInstalledApps().map { it.second } + NotifStore.items.map { it.appName } + NotifStore.ignoredApps)
+            .distinct()
+            .filter { query.isBlank() || it.contains(query, ignoreCase = true) }
+            .sorted()
+        if (allKnownApps.isEmpty()) {
+            ignoredAppsContainer.addView(TextView(this).apply {
+                text = if (query.isNotBlank()) (if (isRo) "Nicio aplicație găsită pentru \"$query\"." else "No app matching \"$query\".")
+                else (if (isRo) "Nicio aplicație detectată încă." else "No apps detected yet.")
+                setTextColor(Color.GRAY); textSize = 13f
+            })
+            return
+        }
+
     for (app in allKnownApps) {
         val isMuted = NotifStore.ignoredApps.contains(app)
         ignoredAppsContainer.addView(Button(this).apply {
@@ -733,21 +873,31 @@ private fun buildFilterChips() {
         })
     }
 }
-private fun sendTestNotif() {
-    val mgr = getSystemService(NotificationManager::class.java)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        mgr.createNotificationChannel(NotificationChannel("vault_test", "Vault Test", NotificationManager.IMPORTANCE_DEFAULT))
+   private fun sendTestNotif() {
+       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+           val granted = ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+           if (!granted) {
+               notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+               return
+           }
+       }
+
+       val mgr = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mgr.createNotificationChannel(NotificationChannel("vault_test", "Vault Test", NotificationManager.IMPORTANCE_HIGH))
+        }
+        val randomCode = (100000..999999).random()
+        val n = NotificationCompat.Builder(this, "vault_test")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(if (isRo) "Cod Securitate Test" else "Test Security Code")
+            .setContentText(if (isRo) "Codul tău este $randomCode. Nu îl distribui!" else "Your verification code is $randomCode. Do not share!")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        try { mgr.notify(999, n) } catch (_: SecurityException) {}
+        Toast.makeText(this, if (isRo) "Notificare test trimisă!" else "Test alert sent!", Toast.LENGTH_SHORT).show()
     }
-    val randomCode = (100000..999999).random()
-    val n = NotificationCompat.Builder(this, "vault_test")
-        .setSmallIcon(android.R.drawable.ic_dialog_info)
-        .setContentTitle(if (isRo) "Cod Securitate Test" else "Test Security Code")
-        .setContentText(if (isRo) "Codul tău este $randomCode. Nu îl distribui!" else "Your verification code is $randomCode. Do not share!")
-        .build()
-    try { mgr.notify(999, n) } catch (_: SecurityException) {}
-    Toast.makeText(this, if (isRo) "Notificare test trimisă!" else "Test alert sent!", Toast.LENGTH_SHORT).show()
-}
-override fun onStart() {
+
+    override fun onStart() {
     super.onStart()
     if (bioAutoLock && !isUnlocked && !isPromptOpen) {
         lockLayout.visibility = View.VISIBLE; mainAppShell.visibility = View.GONE; promptBiometrics()
@@ -803,6 +953,10 @@ override fun onStop() {
             val isIdleMode = pm.isDeviceIdleMode
             val isIgnoringOptimizations = pm.isIgnoringBatteryOptimizations(packageName)
             val isPowerSaveMode = pm.isPowerSaveMode
+            val bbPrefs = getSharedPreferences("crash_blackbox", Context.MODE_PRIVATE)
+            val lastCrash = bbPrefs.getString("last_crash_report", null) ?: "Status: CLEAN (No crashes recorded)"
+            val lastAnr = bbPrefs.getString("last_anr_report", null) ?: "Status: CLEAN (0 UI freezes / ANRs)"
+            val recentTrail = CrashBlackBox.getBreadcrumbsText()
 
             debugText.text = """
                 [DEBUG TIMESTAMP & APP:UPDATE]
@@ -813,6 +967,11 @@ override fun onStop() {
                 Status: $netStatus
                 $netReason
                 Update available = $isUpdateAvailable (${if (isUpdateAvailable) "Update ready" else "No update available"})
+                [APP:CRASH & ANR BLACKBOX]
+                $lastCrash
+                $lastAnr
+                Current Session Trail: $recentTrail
+
 
                 [OS.POWER:CHANGED TELEMETRY]
                 isCharging: $isCharging ($batteryPct%)
@@ -922,8 +1081,26 @@ private fun hasListenerAccess() = Settings.Secure.getString(contentResolver, "en
             triggerScrollFreeze()
         }
     }
+    private fun getAllInstalledApps(): List<Pair<String, String>> {
+        val pm = packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(mainIntent, android.content.pm.PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(mainIntent, 0)
+        }
+        return resolveInfos
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .distinctBy { it.first }
+            .filter { it.first != packageName }
+            .sortedBy { it.second.lowercase() }
+    }
 
 }
+
 
 
 

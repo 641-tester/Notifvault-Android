@@ -3,13 +3,13 @@ plugins {
 }
 
 android {
-    namespace = "com.example.notifvault"
+    namespace = "com.alex.notifvault"
     compileSdk {
         version = release(37)
     }
 
     defaultConfig {
-        applicationId = "com.example.notifvault"
+        applicationId = "com.alex.notifvault"
         minSdk = 26
         targetSdk = 37
         versionCode = 1
@@ -20,10 +20,13 @@ android {
 
     buildTypes {
         release {
-            optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
-            }
+            isMinifyEnabled = false
+            isShrinkResources = false
+
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
     compileOptions {
